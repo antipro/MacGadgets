@@ -15,5 +15,10 @@ class BaseGadgetModule: NSObject, GadgetModule {
 
     func populateMenu(into menu: NSMenu) {}
     func refreshMenuState() {}
+    func systemWillSleep() {}
+    func systemDidWake() {}
+    func displayDidSleep() {}
+    func displayDidWake() {}
+    func powerStateDidChange() {}
     func shutdown() {}
 }

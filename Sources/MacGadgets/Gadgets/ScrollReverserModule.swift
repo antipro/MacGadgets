@@ -18,6 +18,9 @@ final class ScrollReverserModule: BaseGadgetModule, ObservableObject {
     private let defaults = UserDefaults.standard
     private let eventTap = ScrollEventTap()
     private var permissionPollTimer: Timer?
+    private var permissionPollLowPower = false
+    private var isSleeping = false
+    private var isDisplaySleeping = false
     private var hasPromptedThisSession = false
 
     @Published var isModuleEnabled: Bool {
@@ -162,15 +165,53 @@ final class ScrollReverserModule: BaseGadgetModule, ObservableObject {
         startPermissionPolling()
     }
 
+    override func systemWillSleep() {
+        isSleeping = true
+        stopPermissionPolling()
+    }
+
+    override func systemDidWake() {
+        isSleeping = false
+        if isAnyEnabled && !isTapRunning {
+            checkPermissionAndRetry()
+        }
+    }
+
+    override func displayDidSleep() {
+        isDisplaySleeping = true
+        stopPermissionPolling()
+    }
+
+    override func displayDidWake() {
+        isDisplaySleeping = false
+        if isAnyEnabled && !isTapRunning {
+            checkPermissionAndRetry()
+        }
+    }
+
+    override func powerStateDidChange() {
+        if permissionPollTimer != nil {
+            startPermissionPolling()
+        }
+    }
+
     private func startPermissionPolling() {
-        guard permissionPollTimer == nil else { return }
+        guard !isSleeping && !isDisplaySleeping else { return }
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if permissionPollTimer != nil && permissionPollLowPower == lowPower {
+            return
+        }
+        permissionPollTimer?.invalidate()
+        permissionPollLowPower = lowPower
+        let interval: TimeInterval = lowPower ? 3.0 : 1.5
         let timer = Timer(
-            timeInterval: 1.5,
+            timeInterval: interval,
             target: self,
             selector: #selector(handlePermissionPollTick),
             userInfo: nil,
             repeats: true
         )
+        timer.tolerance = lowPower ? 1.0 : 0.5
         RunLoop.main.add(timer, forMode: .common)
         permissionPollTimer = timer
     }

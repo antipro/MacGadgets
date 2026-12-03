@@ -728,6 +728,7 @@ struct CMDNSHandleOpaque {
     DNSRecordRef record;
     pthread_t thread;
     int fd;
+    int wake_fds[2];
     volatile int running;
     volatile int registered;
     volatile int failed;
@@ -756,12 +757,22 @@ static void cmdns_record_callback(
 static void *cmdns_thread_main(void *arg) {
     struct CMDNSHandleOpaque *handle = (struct CMDNSHandleOpaque *)arg;
     while (handle->running) {
-        struct pollfd pfd;
-        pfd.fd = handle->fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, 200);
-        if (pr > 0) {
+        struct pollfd pfds[2];
+        pfds[0].fd = handle->fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = handle->wake_fds[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[1].revents & POLLIN) {
+            break;
+        }
+        if (pfds[0].revents & POLLIN) {
             DNSServiceErrorType err = p_DNSServiceProcessResult(handle->connection);
             if (err != kDNSServiceErr_NoError) {
                 handle->failed = err;
@@ -830,9 +841,18 @@ CMDNSHandle cmdns_register_host(const char *label, uint32_t ipv4_network_order, 
         return NULL;
     }
 
+    if (pipe(handle->wake_fds) != 0) {
+        p_DNSServiceRefDeallocate(handle->connection);
+        free(handle);
+        if (out_err) *out_err = kDNSServiceErr_Unknown;
+        return NULL;
+    }
+
     handle->running = 1;
     if (pthread_create(&handle->thread, NULL, cmdns_thread_main, handle) != 0) {
         handle->running = 0;
+        close(handle->wake_fds[0]);
+        close(handle->wake_fds[1]);
         p_DNSServiceRefDeallocate(handle->connection);
         free(handle);
         if (out_err) *out_err = kDNSServiceErr_Unknown;
@@ -850,9 +870,16 @@ CMDNSHandle cmdns_register_host(const char *label, uint32_t ipv4_network_order, 
 void cmdns_unregister(CMDNSHandle handle) {
     if (!handle) return;
     handle->running = 0;
+    if (handle->wake_fds[1] >= 0) {
+        char byte = 1;
+        ssize_t ignored = write(handle->wake_fds[1], &byte, 1);
+        (void)ignored;
+    }
     if (handle->thread) {
         pthread_join(handle->thread, NULL);
     }
+    if (handle->wake_fds[0] >= 0) close(handle->wake_fds[0]);
+    if (handle->wake_fds[1] >= 0) close(handle->wake_fds[1]);
     if (handle->connection && p_DNSServiceRefDeallocate) {
         p_DNSServiceRefDeallocate(handle->connection);
         handle->connection = NULL;

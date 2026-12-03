@@ -63,10 +63,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         refreshStatusItem()
 
-        NotificationCenter.default.addObserver(
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(systemWillSleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        workspaceCenter.addObserver(
             self,
             selector: #selector(systemDidWake),
             name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(displayDidSleep),
+            name: NSWorkspace.screensDidSleepNotification,
+            object: nil
+        )
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(displayDidWake),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(powerStateDidChange),
+            name: Notification.Name.NSProcessInfoPowerStateDidChange,
             object: nil
         )
     }
@@ -261,8 +286,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.terminate(nil)
     }
 
+    @objc private func systemWillSleep() {
+        modules.forEach { $0.systemWillSleep() }
+    }
+
     @objc private func systemDidWake() {
-        modules.forEach { $0.refreshMenuState() }
+        modules.forEach {
+            $0.systemDidWake()
+            $0.refreshMenuState()
+        }
         refreshStatusItem()
+    }
+
+    @objc private func displayDidSleep() {
+        modules.forEach { $0.displayDidSleep() }
+    }
+
+    @objc private func displayDidWake() {
+        modules.forEach {
+            $0.displayDidWake()
+            $0.refreshMenuState()
+        }
+        refreshStatusItem()
+    }
+
+    @objc nonisolated private func powerStateDidChange() {
+        Task { @MainActor [weak self] in
+            self?.modules.forEach { $0.powerStateDidChange() }
+        }
     }
 }

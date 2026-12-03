@@ -48,6 +48,10 @@ final class KDEConnectModule: BaseGadgetModule, ObservableObject, KDEConnectTran
     private var transport: KDEConnectTransport?
     private var discoveryTimer: Timer?
     private var clipboardTimer: Timer?
+    private var isSleeping = false
+    private var isDisplaySleeping = false
+    private var clipboardTimerLowPower = false
+    private var discoveryTimerLowPower = false
 
     private var lastObservedChangeCount: Int = NSPasteboard.general.changeCount
     private var lastClipboardTimestampMs: Int64 = 0
@@ -150,7 +154,7 @@ final class KDEConnectModule: BaseGadgetModule, ObservableObject, KDEConnectTran
             try newTransport.start()
             self.transport = newTransport
 
-            startDiscoveryTimer()
+            updateDiscoveryTimer()
             updateClipboardTimer()
             rebuildDeviceList()
         } catch {
@@ -171,6 +175,41 @@ final class KDEConnectModule: BaseGadgetModule, ObservableObject, KDEConnectTran
         pairingRequestedByUs.removeAll()
         incomingPairRequests.removeAll()
         rebuildDeviceList()
+    }
+
+    override func systemWillSleep() {
+        isSleeping = true
+        updateDiscoveryTimer()
+        updateClipboardTimer()
+    }
+
+    override func systemDidWake() {
+        isSleeping = false
+        updateDiscoveryTimer()
+        updateClipboardTimer()
+        if isEnabled {
+            transport?.broadcastIdentity()
+        }
+    }
+
+    override func displayDidSleep() {
+        isDisplaySleeping = true
+        updateDiscoveryTimer()
+        updateClipboardTimer()
+    }
+
+    override func displayDidWake() {
+        isDisplaySleeping = false
+        updateDiscoveryTimer()
+        updateClipboardTimer()
+        if isEnabled {
+            transport?.broadcastIdentity()
+        }
+    }
+
+    override func powerStateDidChange() {
+        updateDiscoveryTimer()
+        updateClipboardTimer()
     }
 
     func refreshDiscovery() {
@@ -524,28 +563,51 @@ final class KDEConnectModule: BaseGadgetModule, ObservableObject, KDEConnectTran
 
     // MARK: - Timers & Helpers
 
-    private func startDiscoveryTimer() {
+    private func updateDiscoveryTimer() {
+        let shouldRun = isEnabled && transport != nil && !isSleeping && !isDisplaySleeping
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if !shouldRun {
+            discoveryTimer?.invalidate()
+            discoveryTimer = nil
+            return
+        }
+        if discoveryTimer != nil && discoveryTimerLowPower == lowPower {
+            return
+        }
         discoveryTimer?.invalidate()
-        discoveryTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        discoveryTimerLowPower = lowPower
+        let interval: TimeInterval = lowPower ? 60.0 : 30.0
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.transport?.broadcastIdentity()
             }
         }
+        timer.tolerance = lowPower ? 15.0 : 5.0
+        discoveryTimer = timer
     }
 
     private func updateClipboardTimer() {
-        let shouldRun = isEnabled && isClipboardSyncEnabled && connectedPairedCount > 0
-        if shouldRun && clipboardTimer == nil {
-            lastObservedChangeCount = NSPasteboard.general.changeCount
-            clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.pollLocalClipboard()
-                }
-            }
-        } else if !shouldRun {
+        let shouldRun = isEnabled && isClipboardSyncEnabled && connectedPairedCount > 0 && !isSleeping && !isDisplaySleeping
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if !shouldRun {
             clipboardTimer?.invalidate()
             clipboardTimer = nil
+            return
         }
+        if clipboardTimer != nil && clipboardTimerLowPower == lowPower {
+            return
+        }
+        clipboardTimer?.invalidate()
+        clipboardTimerLowPower = lowPower
+        lastObservedChangeCount = NSPasteboard.general.changeCount
+        let interval: TimeInterval = lowPower ? 2.5 : 1.0
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pollLocalClipboard()
+            }
+        }
+        timer.tolerance = lowPower ? 0.75 : 0.3
+        clipboardTimer = timer
     }
 
     private func pollLocalClipboard() {

@@ -38,6 +38,9 @@ final class AndroidDriveModule: BaseGadgetModule, ObservableObject {
     private let workQueue = DispatchQueue(label: "com.macgadgets.android-drive.work")
     private var hotplugMonitor: USBHotplugMonitor?
     private var healthTimer: Timer?
+    private var healthTimerLowPower = false
+    private var isSleeping = false
+    private var isDisplaySleeping = false
     private var unmountObserver: NSObjectProtocol?
 
     private var activeClient: MTPClient?
@@ -532,15 +535,61 @@ final class AndroidDriveModule: BaseGadgetModule, ObservableObject {
         }
     }
 
+    override func systemWillSleep() {
+        isSleeping = true
+        updateHealthTimer()
+    }
+
+    override func systemDidWake() {
+        isSleeping = false
+        if case .mounted = state {
+            handleHealthTimerTick()
+        }
+        updateHealthTimer()
+    }
+
+    override func displayDidSleep() {
+        isDisplaySleeping = true
+        updateHealthTimer()
+    }
+
+    override func displayDidWake() {
+        isDisplaySleeping = false
+        if case .mounted = state {
+            handleHealthTimerTick()
+        }
+        updateHealthTimer()
+    }
+
+    override func powerStateDidChange() {
+        updateHealthTimer()
+    }
+
     private func startHealthTimer() {
+        updateHealthTimer()
+    }
+
+    private func updateHealthTimer() {
+        guard case .mounted = state, !isSleeping, !isDisplaySleeping else {
+            healthTimer?.invalidate()
+            healthTimer = nil
+            return
+        }
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if healthTimer != nil && healthTimerLowPower == lowPower {
+            return
+        }
         healthTimer?.invalidate()
+        healthTimerLowPower = lowPower
+        let interval: TimeInterval = lowPower ? 6.0 : 3.0
         let timer = Timer(
-            timeInterval: 3.0,
+            timeInterval: interval,
             target: self,
             selector: #selector(handleHealthTimerTick),
             userInfo: nil,
             repeats: true
         )
+        timer.tolerance = lowPower ? 2.0 : 1.0
         RunLoop.main.add(timer, forMode: .common)
         healthTimer = timer
     }

@@ -32,9 +32,9 @@ enum KDEConnectTLSError: Error, LocalizedError {
 final class KDEConnectTLSSocket {
     private let fd: Int32
     private var sslContext: SSLContext?
-    private let writeLock = NSLock()
-    private let closeLock = NSLock()
+    private let sslLock = NSLock()
     private var isClosed = false
+    private var isShutDown = false
 
     private(set) var peerCertificateDER: Data?
 
@@ -46,28 +46,28 @@ final class KDEConnectTLSSocket {
 
     deinit {
         close()
+        Darwin.close(fd)
     }
 
     func close() {
-        closeLock.lock()
+        sslLock.lock()
+        if !isShutDown {
+            isShutDown = true
+            Darwin.shutdown(fd, SHUT_RDWR)
+        }
         let alreadyClosed = isClosed
         isClosed = true
         let ctx = sslContext
         sslContext = nil
-        closeLock.unlock()
-
-        if !alreadyClosed {
-            if let ctx {
-                SSLClose(ctx)
-            }
-            Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
+        if !alreadyClosed, let ctx {
+            SSLClose(ctx)
         }
+        sslLock.unlock()
     }
 
     var closed: Bool {
-        closeLock.lock()
-        defer { closeLock.unlock() }
+        sslLock.lock()
+        defer { sslLock.unlock() }
         return isClosed
     }
 
@@ -210,20 +210,40 @@ final class KDEConnectTLSSocket {
     }
 
     func readTLS(maxLength: Int = 16384) throws -> Data {
-        guard let ctx = sslContext else {
-            throw KDEConnectTLSError.ioFailed(errSecBadReq)
-        }
         var buffer = [UInt8](repeating: 0, count: maxLength)
         while true {
+            sslLock.lock()
+            if isClosed {
+                sslLock.unlock()
+                return Data()
+            }
+            guard let ctx = sslContext else {
+                sslLock.unlock()
+                throw KDEConnectTLSError.ioFailed(errSecBadReq)
+            }
             var buffered = 0
             SSLGetBufferedReadSize(ctx, &buffered)
+            sslLock.unlock()
+
             if buffered == 0 {
-                if !waitReadable(timeoutMs: -1) {
+                if !waitReadableUntilDataOrClosed() {
                     return Data()
                 }
             }
+
+            sslLock.lock()
+            if isClosed {
+                sslLock.unlock()
+                return Data()
+            }
+            guard let activeCtx = sslContext else {
+                sslLock.unlock()
+                throw KDEConnectTLSError.ioFailed(errSecBadReq)
+            }
             var processed = 0
-            let status = SSLRead(ctx, &buffer, maxLength, &processed)
+            let status = SSLRead(activeCtx, &buffer, maxLength, &processed)
+            sslLock.unlock()
+
             if processed > 0 {
                 return Data(buffer[0..<processed])
             }
@@ -238,9 +258,9 @@ final class KDEConnectTLSSocket {
     }
 
     func writeTLS(_ data: Data) throws {
-        writeLock.lock()
-        defer { writeLock.unlock() }
-        guard let ctx = sslContext else {
+        sslLock.lock()
+        defer { sslLock.unlock() }
+        guard !isClosed, let ctx = sslContext else {
             throw KDEConnectTLSError.ioFailed(errSecBadReq)
         }
         try data.withUnsafeBytes { rawBuf in
@@ -259,6 +279,17 @@ final class KDEConnectTLSSocket {
     }
 
     // MARK: - Low-level Socket I/O for SSLContext
+
+    private func waitReadableUntilDataOrClosed() -> Bool {
+        while !closed {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            // close() calls shutdown(fd, SHUT_RDWR) which wakes poll() immediately.
+            let rc = Darwin.poll(&pfd, 1, 5000)
+            if rc > 0 { return true }
+            if rc < 0 && errno != EINTR { return false }
+        }
+        return false
+    }
 
     private func waitReadable(timeoutMs: Int32) -> Bool {
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)

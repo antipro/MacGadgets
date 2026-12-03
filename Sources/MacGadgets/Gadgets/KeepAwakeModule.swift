@@ -55,6 +55,9 @@ final class KeepAwakeModule: BaseGadgetModule, ObservableObject {
     private let defaults = UserDefaults.standard
     private let assertion = PowerAssertion()
     private var ticker: Timer?
+    private var expiryTimer: Timer?
+    private var isSleeping = false
+    private var isDisplaySleeping = false
 
     @Published private(set) var session: Session?
     @Published private(set) var now: Date = Date()
@@ -173,6 +176,28 @@ final class KeepAwakeModule: BaseGadgetModule, ObservableObject {
         }
     }
 
+    override func systemWillSleep() {
+        isSleeping = true
+        updateTickerForCurrentState()
+    }
+
+    override func systemDidWake() {
+        isSleeping = false
+        handleTimerTick()
+        updateTickerForCurrentState()
+    }
+
+    override func displayDidSleep() {
+        isDisplaySleeping = true
+        updateTickerForCurrentState()
+    }
+
+    override func displayDidWake() {
+        isDisplaySleeping = false
+        handleTimerTick()
+        updateTickerForCurrentState()
+    }
+
     // MARK: - Session control
 
     @discardableResult
@@ -191,7 +216,7 @@ final class KeepAwakeModule: BaseGadgetModule, ObservableObject {
         session = Session(startedAt: now, duration: duration, scope: effectiveScope, presetId: presetId)
         lastFinishedMessage = nil
         lastErrorMessage = nil
-        startTicker()
+        updateTickerForCurrentState()
         onStateChange?()
         return true
     }
@@ -199,22 +224,50 @@ final class KeepAwakeModule: BaseGadgetModule, ObservableObject {
     private func finish(reason: String) {
         assertion.release()
         session = nil
-        ticker?.invalidate()
-        ticker = nil
+        stopTimers()
         lastFinishedMessage = reason
         onStateChange?()
         NSSound(named: "Glass")?.play()
     }
 
-    private func startTicker() {
+    private func stopTimers() {
         ticker?.invalidate()
+        ticker = nil
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+    }
+
+    private func updateTickerForCurrentState() {
+        stopTimers()
+        guard let session else { return }
+
+        if isSleeping || isDisplaySleeping {
+            // Pause UI ticks while the screen is off, but still release the assertion on expiry.
+            if let remaining = session.remaining(at: Date()), remaining > 0 {
+                let timer = Timer(
+                    timeInterval: remaining,
+                    target: self,
+                    selector: #selector(handleTimerTick),
+                    userInfo: nil,
+                    repeats: false
+                )
+                timer.tolerance = 1.0
+                RunLoop.main.add(timer, forMode: .common)
+                expiryTimer = timer
+            }
+            return
+        }
+
+        // Indefinite sessions only display "∞" in the menu bar; tick infrequently when idle.
+        let interval: TimeInterval = session.duration == nil ? 60.0 : 1.0
         let timer = Timer(
-            timeInterval: 1,
+            timeInterval: interval,
             target: self,
             selector: #selector(handleTimerTick),
             userInfo: nil,
             repeats: true
         )
+        timer.tolerance = session.duration == nil ? 10.0 : 0.2
         RunLoop.main.add(timer, forMode: .common)
         ticker = timer
     }
@@ -230,8 +283,7 @@ final class KeepAwakeModule: BaseGadgetModule, ObservableObject {
     }
 
     override func shutdown() {
-        ticker?.invalidate()
-        ticker = nil
+        stopTimers()
         assertion.release()
     }
 }

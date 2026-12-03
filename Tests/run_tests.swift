@@ -599,6 +599,18 @@ private func testKDEConnectCryptoAndTLSHandshake() throws {
     if let serverErr { throw serverErr }
     check(String(data: receivedData, encoding: .utf8) == "ping\n", "Server received encrypted ping")
     check(String(data: reply, encoding: .utf8) == "pong\n", "Client received encrypted pong")
+
+    // Concurrent close while readTLS is waiting should wake cleanly without crashing
+    let closeGroup = DispatchGroup()
+    closeGroup.enter()
+    DispatchQueue.global().async {
+        defer { closeGroup.leave() }
+        _ = try? sockServer.readTLS()
+    }
+    usleep(50_000)
+    sockServer.close()
+    sockClient.close()
+    closeGroup.wait()
 }
 
 @main
