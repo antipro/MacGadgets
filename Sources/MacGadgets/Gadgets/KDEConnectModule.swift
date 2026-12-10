@@ -502,8 +502,8 @@ final class KDEConnectModule: BaseGadgetModule, ObservableObject, KDEConnectTran
 
     private func handleSharePacket(_ packet: KDEConnectPacket, from link: KDEConnectLink) {
         if let port = packet.transferPort,
-           let rawName = packet.shareFilename,
            let transport {
+            let rawName = packet.shareFilename ?? ""
             let safeName = (rawName as NSString).lastPathComponent
             let filename = safeName.isEmpty ? "shared_file" : safeName
             let destinationURL = Self.uniqueDownloadsURL(for: filename)
